@@ -1,0 +1,185 @@
+"""
+Analyze the recordings made with record_session.py (one two three, hello, yes, no).
+
+Prints, per phrase: how many recordings had a detectable voice event, event duration,
+dominant vibration frequency and contrast. Shows three figures:
+  1. Average vibration envelope per phrase (aligned at the start of the event)
+  2. Average spectrogram per phrase
+  3. Duration versus dominant frequency for every recording
+
+Use it BEFORE training to see whether the phrases look different from each other.
+Install: pip install numpy pandas scipy matplotlib
+"""
+
+import glob
+import os
+import re
+import warnings
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.signal import butter, sosfiltfilt, spectrogram
+
+# ===== Edit these =====
+REC_DIR = "recordings_4words"
+FS = 800
+# ======================
+
+WINDOW = 20                     # samples per envelope frame (25 ms)
+PRE_FRAMES = 4                  # frames shown before the event start (0.1 s)
+ENV_FRAMES = 120                # frames shown after the event start (3 s)
+SPEC_SECONDS = 2.2
+NPERSEG, NOVERLAP = 128, 96
+
+sos = butter(4, 20, btype="highpass", fs=FS, output="sos")
+
+
+def segments(active, gap=12, min_len=6):
+    """Group active frames into events; gaps shorter than `gap` frames are merged."""
+    segs, start, last = [], None, None
+    for i, a in enumerate(active):
+        if a:
+            if start is None:
+                start = i
+            last = i
+        elif start is not None and i - last > gap:
+            if last - start + 1 >= min_len:
+                segs.append((start, last))
+            start = None
+    if start is not None and last - start + 1 >= min_len:
+        segs.append((start, last))
+    return segs
+
+
+def analyze(path):
+    sig = pd.read_csv(path)[["x_g", "y_g", "z_g"]].to_numpy()
+    ac = sosfiltfilt(sos, sig, axis=0)
+    mag = np.linalg.norm(ac, axis=1)
+    nfr = len(mag) // WINDOW
+    env = mag[: nfr * WINDOW].reshape(nfr, WINDOW).mean(axis=1)
+
+    med = np.median(env)
+    mad = np.median(np.abs(env - med))
+    thr = med + 5 * max(mad, 1e-4)
+    segs = segments(env > thr)
+    if not segs:
+        return None
+
+    a, b = max(segs, key=lambda s: env[s[0]:s[1] + 1].sum())     # strongest event
+    i0, i1 = a * WINDOW, (b + 1) * WINDOW
+    ev = ac[i0:i1]
+    power = sum(np.abs(np.fft.rfft(ev[:, k] * np.hanning(len(ev)), n=1024)) ** 2 for k in range(3))
+    freqs = np.fft.rfftfreq(1024, 1 / FS)
+    m = (freqs >= 60) & (freqs <= 350)
+    dom = float(freqs[m][np.argmax(power[m])])
+
+    env_al = np.full(PRE_FRAMES + ENV_FRAMES, np.nan)             # envelope aligned at the event start
+    lo, hi = max(a - PRE_FRAMES, 0), min(a + ENV_FRAMES, nfr)
+    env_al[lo - (a - PRE_FRAMES): hi - (a - PRE_FRAMES)] = env[lo:hi]
+
+    n = int(SPEC_SECONDS * FS)                                    # spectrogram slice aligned at the event start
+    start = i0 - PRE_FRAMES * WINDOW
+    sl = np.zeros((n, 3))
+    lo, hi = max(start, 0), min(start + n, len(ac))
+    sl[lo - start: hi - start] = ac[lo:hi]
+    P = None
+    for k in range(3):
+        f, t, S = spectrogram(sl[:, k], fs=FS, nperseg=NPERSEG, noverlap=NOVERLAP)
+        P = S if P is None else P + S
+
+    return {
+        "duration": (b - a + 1) * WINDOW / FS,
+        "dom": dom,
+        "contrast": float(env[a:b + 1].mean() / (med + 1e-9)),
+        "env": env_al,
+        "spec": 10 * np.log10(P + 1e-12),
+        "f": f, "t": t,
+    }
+
+
+def main():
+    paths = sorted(glob.glob(os.path.join(REC_DIR, "*.csv")))
+    if not paths:
+        raise SystemExit("No CSV files found in '%s'." % REC_DIR)
+
+    data, missing = {}, {}
+    for p in paths:
+        name = os.path.basename(p)
+        label = re.sub(r"_\d+$", "", os.path.splitext(name)[0])
+        r = analyze(p)
+        if r is None:
+            missing.setdefault(label, []).append(name)
+            continue
+        data.setdefault(label, []).append(r)
+
+    labels = sorted(set(data) | set(missing))
+    print("\n%-12s %5s %9s %17s %17s %15s" % ("phrase", "files", "detected", "duration (s)", "dominant (Hz)", "contrast"))
+    for lab in labels:
+        rs = data.get(lab, [])
+        total = len(rs) + len(missing.get(lab, []))
+        if rs:
+            d = np.array([r["duration"] for r in rs])
+            fq = np.array([r["dom"] for r in rs])
+            c = np.array([r["contrast"] for r in rs])
+            print("%-12s %5d %9d %8.2f +/- %4.2f %8.0f +/- %4.0f %7.1f +/- %4.1f"
+                  % (lab, total, len(rs), d.mean(), d.std(), fq.mean(), fq.std(), c.mean(), c.std()))
+        else:
+            print("%-12s %5d %9d" % (lab, total, 0))
+    for lab, names in missing.items():
+        print("\nNo voice event found in (probably bad, re-record):", ", ".join(names))
+
+    colors = dict(zip(labels, plt.rcParams["axes.prop_cycle"].by_key()["color"]))
+
+    # Figure 1: average envelope per phrase
+    plt.figure(figsize=(10, 4.5))
+    t_env = (np.arange(PRE_FRAMES + ENV_FRAMES) - PRE_FRAMES) * WINDOW / FS
+    for lab in labels:
+        if lab not in data:
+            continue
+        stack = np.array([r["env"] for r in data[lab]])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mean = np.nanmean(stack, axis=0)
+        plt.plot(t_env, mean, label="%s (n=%d)" % (lab, len(stack)), color=colors[lab], linewidth=2)
+    plt.xlabel("Seconds from the start of the voice event")
+    plt.ylabel("Vibration strength (g)")
+    plt.title("Average vibration envelope per phrase")
+    plt.legend()
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+
+    # Figure 2: average spectrogram per phrase
+    shown = [lab for lab in labels if lab in data]
+    cols = 2
+    rows = int(np.ceil(len(shown) / cols))
+    fig, axs = plt.subplots(rows, cols, figsize=(11, 4 * rows), squeeze=False)
+    vmin = min(np.mean([r["spec"] for r in data[l]], axis=0).min() for l in shown)
+    vmax = max(np.mean([r["spec"] for r in data[l]], axis=0).max() for l in shown)
+    for ax, lab in zip(axs.flat, shown):
+        mean_spec = np.mean([r["spec"] for r in data[lab]], axis=0)
+        ax.pcolormesh(data[lab][0]["t"], data[lab][0]["f"], mean_spec, shading="gouraud", vmin=vmin, vmax=vmax)
+        ax.set_title("%s (average of %d)" % (lab, len(data[lab])))
+        ax.set_ylabel("Frequency (Hz)")
+        ax.set_xlabel("Seconds")
+    for ax in list(axs.flat)[len(shown):]:
+        ax.axis("off")
+    fig.tight_layout()
+
+    # Figure 3: duration versus dominant frequency
+    plt.figure(figsize=(7, 5))
+    for lab in shown:
+        plt.scatter([r["duration"] for r in data[lab]], [r["dom"] for r in data[lab]],
+                    label=lab, color=colors[lab], alpha=0.7)
+    plt.xlabel("Event duration (s)")
+    plt.ylabel("Dominant frequency (Hz)")
+    plt.title("Each dot is one recording")
+    plt.legend()
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()
