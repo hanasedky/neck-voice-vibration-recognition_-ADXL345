@@ -1,0 +1,95 @@
+#include <SPI.h>
+
+//use this to test if adxl345 is functioning correctly 
+// Wiring (SPI): SCL->13, SDO->12, SDA->11, CS->10, VCC->3.3V, GND->GND
+// Serial Monitor: 115200 baud. Send 'p' to toggle Serial Plotter format.
+
+const uint8_t CS_PIN = 10;
+const float COUNTS_PER_G = 256.0;   // full resolution, +/-2 g
+bool plotterMode = false;
+
+void writeReg(uint8_t reg, uint8_t val) {
+  digitalWrite(CS_PIN, LOW);
+  SPI.transfer(reg);
+  SPI.transfer(val);
+  digitalWrite(CS_PIN, HIGH);
+}
+
+uint8_t readReg(uint8_t reg) {
+  digitalWrite(CS_PIN, LOW);
+  SPI.transfer(reg | 0x80);
+  uint8_t v = SPI.transfer(0);
+  digitalWrite(CS_PIN, HIGH);
+  return v;
+}
+
+void readXYZ(int16_t &x, int16_t &y, int16_t &z) {
+  uint8_t b[6];
+  digitalWrite(CS_PIN, LOW);
+  SPI.transfer(0x32 | 0xC0);               // burst read X, Y, Z
+  for (uint8_t i = 0; i < 6; i++) b[i] = SPI.transfer(0);
+  digitalWrite(CS_PIN, HIGH);
+  x = (int16_t)((b[1] << 8) | b[0]);
+  y = (int16_t)((b[3] << 8) | b[2]);
+  z = (int16_t)((b[5] << 8) | b[4]);
+}
+
+const char* orientation(float x, float y, float z) {
+  float ax = fabs(x), ay = fabs(y), az = fabs(z);
+  if (az >= ax && az >= ay && az > 0.7) return z > 0 ? "Z axis UP" : "Z axis DOWN";
+  if (ax >= ay && ax >= az && ax > 0.7) return x > 0 ? "X axis UP" : "X axis DOWN";
+  if (ay >= ax && ay >= az && ay > 0.7) return y > 0 ? "Y axis UP" : "Y axis DOWN";
+  return "tilted / moving";
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(CS_PIN, OUTPUT);
+  digitalWrite(CS_PIN, HIGH);
+  SPI.begin();
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE3));
+  delay(10);
+
+  uint8_t id = readReg(0x00);
+  Serial.print(F("Device ID = 0x"));
+  Serial.println(id, HEX);
+  if (id != 0xE5) {
+    Serial.println(F("ADXL345 not found! Expected 0xE5. Check wiring: CS->10, SDA->11, SDO->12, SCL->13, 3.3V, GND"));
+    while (1) {}
+  }
+
+  writeReg(0x31, 0x08);   // full resolution, +/-2 g
+  writeReg(0x2C, 0x0A);   // 100 Hz
+  writeReg(0x2D, 0x08);   // measure mode
+
+  Serial.println(F("ADXL345 OK. Tilt the sensor and watch the values."));
+  Serial.println(F("Flat and still: one axis should read about +1.00 or -1.00 g, the other two about 0."));
+  Serial.println(F("Send 'p' for Serial Plotter format."));
+}
+
+void loop() {
+  if (Serial.available() && Serial.read() == 'p') plotterMode = !plotterMode;
+
+  long sx = 0, sy = 0, sz = 0;
+  const uint8_t N = 8;                      // average 8 readings to reduce noise
+  for (uint8_t i = 0; i < N; i++) {
+    int16_t x, y, z;
+    readXYZ(x, y, z);
+    sx += x; sy += y; sz += z;
+    delay(10);
+  }
+  float gx = sx / (float)N / COUNTS_PER_G;
+  float gy = sy / (float)N / COUNTS_PER_G;
+  float gz = sz / (float)N / COUNTS_PER_G;
+
+  if (plotterMode) {
+    Serial.print(F("X:")); Serial.print(gx, 2);
+    Serial.print(F(",Y:")); Serial.print(gy, 2);
+    Serial.print(F(",Z:")); Serial.println(gz, 2);
+  } else {
+    Serial.print(F("X = ")); Serial.print(gx, 2);
+    Serial.print(F(" g   Y = ")); Serial.print(gy, 2);
+    Serial.print(F(" g   Z = ")); Serial.print(gz, 2);
+    Serial.print(F(" g   | ")); Serial.println(orientation(gx, gy, gz));
+  }
+}
